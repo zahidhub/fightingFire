@@ -153,6 +153,30 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 			msg["reply"].(chan Message) <- Message{"ok": true, "info": "registered"}
 		}
 		return
+
+	case "requestWater":
+		amount := msg["amount"].(int)
+		available := manager["water"].(int)
+		take := min(amount, available)
+		manager["water"] = available - take
+		msg["reply"].(chan Message) <- Message{"ok" : true , "got" : take}
+
+	case "extinguish" :
+		x, y := msg["x"].(int), msg["y"].(int)
+		water := msg["water"].(int)
+		cell := grid[x][y]
+		if cell["fire"].(bool){
+			intensity := cell["intensity"].(int) - water
+			if intensity <= 0 {
+				cell["fire"] = false
+				cell["intensity"] = 0
+			} else{
+				cell["intensity"] = intensity
+			}
+			msg["reply"].(chan Message) <- Message{"ok" : true}
+		} else{
+			msg["reply"].(chan Message) <- Message{"ok" : false, "info" : "no fire here"}
+		}
 	// TODO to complete Task 0: implementation of other messages for the following actions:
 	// - truck requests position of the closes fire
 	// - truck moves around the grid (n, s, e, w)
