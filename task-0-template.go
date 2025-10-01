@@ -158,6 +158,23 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 	// - truck moves around the grid (n, s, e, w)
 	// - truck requests water
 	// - truck extinguishes fire
+
+	//Truck requests position of closest fire
+	case "nearest_fire_request":
+		x, y := msg["x"].(int), msg["y"].(int)
+		nearestX, nearestY := findNearestFire(grid, x, y)
+
+		if nearestX == -1 && nearestY == -1 {
+			msg["reply"].(chan Message) <- Message{"ok": false, "info": "no fires detected"}
+		} else {
+			msg["reply"].(chan Message) <- Message{"ok": true, "x": nearestX, "y": nearestY}
+		}
+
+	case "movement_request":
+		x, y := msg["x"].(int), msg["y"].(int)
+		id := msg["from"].(string)
+		direction := msg["direction"]
+
 	default:
 		msg["reply"].(chan Message) <- Message{"ok": false}
 	}
@@ -203,6 +220,34 @@ func refillWater(manager map[string]interface{}) {
 		w = manager["max"].(int)
 	}
 	manager["water"] = w
+}
+
+// search for nearest fire
+func findNearestFire(grid [][]map[string]interface{}, x, y int) (int, int) {
+	size := len(grid)
+	minDistance := size * size
+	nearestX, nearestY := -1, -1
+
+	for i := 0; i < size; i++ {
+		for j := 0; i < size; j++ {
+			if grid[i][j]["fire"].(bool) {
+				dist := abs(i-x) + abs(j-y)
+				if dist < minDistance {
+					minDistance = dist
+					nearestX = i
+					nearestY = j
+				}
+			}
+		}
+	}
+	return nearestX, nearestY
+}
+
+func abs(a int) int {
+	if a < 0 {
+		return -a
+	}
+	return a
 }
 
 // ----------------------- Display -----------------------
