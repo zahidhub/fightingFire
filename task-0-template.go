@@ -133,7 +133,7 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 			truck registration with a network handshake (TCP/NATS).
 		*/
 		// Truck requests to register at position (x, y) on the grid
-		x, y := msg["x"].(int), msg["y"].(int)
+		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
 		id := msg["from"].(string)
 
 		// Validate grid bounds and cell occupancy
@@ -159,15 +159,15 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 		return
 
 	case "requestWater":
-		amount := msg["amount"].(int)
+		amount := int(msg["amount"].(float64))
 		available := manager["water"].(int)
 		take := min(amount, available)
 		manager["water"] = available - take
 		msg["reply"].(chan Message) <- Message{"ok": true, "got": take}
 
 	case "extinguish":
-		x, y := msg["x"].(int), msg["y"].(int)
-		water := msg["water"].(int)
+		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
+		water := int(msg["water"].(float64))
 		cell := grid[x][y]
 		if cell["fire"].(bool) {
 			intensity := cell["intensity"].(int) - water
@@ -197,7 +197,7 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 
 	//Truck requests position of closest fire
 	case "nearest_fire_request":
-		x, y := msg["x"].(int), msg["y"].(int)
+		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
 		id := msg["from"].(string)
 
 		assign := manager["assign"].(map[string][2]int)
@@ -247,7 +247,7 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 
 	//Truck Movement
 	case "movement_request":
-		x, y := msg["x"].(int), msg["y"].(int)
+		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
 		direction := msg["direction"].(string)
 		id := msg["from"].(string)
 
@@ -367,6 +367,52 @@ func min(a, b int) int {
 	return b
 }
 
+func startManagerServer(manager map[string]interface{}, port int) {
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("Manager server error: %v\n", err)
+	}
+	fmt.Printf("Manager listening on %s\n", addr)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				fmt.Printf("Manager accept error: %v\n", err)
+				continue
+			}
+			go handleManagerConnection(manager, conn)
+		}
+	}()
+}
+
+func handleManagerConnection(manager map[string]interface{}, conn net.Conn) {
+	defer conn.Close()
+	var msg Message
+	decoder := json.NewDecoder(conn)
+	if err := decoder.Decode(&msg); err != nil {
+		fmt.Printf("Failed to decode manager message: %v\n", err)
+		return
+	}
+
+	replyChan := make(chan Message, 1)
+	msg["reply"] = replyChan
+
+	// Send to manager inbox as before
+	manager["inbox"].(chan Message) <- msg
+
+	// Wait for reply and send it back over TCP
+	select {
+	case reply := <-replyChan:
+		encoder := json.NewEncoder(conn)
+		_ = encoder.Encode(reply)
+	case <-time.After(2 * time.Second):
+		fmt.Println("Manager timeout responding to client")
+	}
+}
+
+
 // ----------------------- Display -----------------------
 func display(manager map[string]interface{}) {
 	grid := manager["grid"].([][]map[string]interface{})
@@ -413,14 +459,13 @@ func display(manager map[string]interface{}) {
 // Add/modify/expand as needed
 
 // Create a firetruck - note: this creates a local truck but does not register it to the grid
-func createTruck(id string, x, y int, inbox chan Message, port int, peers []string) map[string]interface{} {
+func createTruck(id string, x, y int, port int, managerAddr string, peers []string) map[string]interface{} {
 	return map[string]interface{}{
 		"id":    id,
 		"x":     x,
 		"y":     y,
-		"mgr":   inbox,
-		"reply": make(chan Message, 1),
 		"port" : port,
+		"managerAddr" : managerAddr,
 		"peers" : peers,
 	}
 }
@@ -487,16 +532,40 @@ func sendToTruck(addr string, msg Message) (Message, error) {
 }
 
 // Register a firetruck to the grid via the manager
-func registerTruck(truck map[string]interface{}) {
+func registerTruck(truck map[string]interface{}, managerAddr string) {
 	msg := Message{
 		"type":  "register",
 		"from":  truck["id"],
 		"x":     truck["x"],
 		"y":     truck["y"],
-		"reply": truck["reply"],
 	}
-	truck["mgr"].(chan Message) <- msg
-	<-truck["reply"].(chan Message)
+	reply, err := sendToManager(managerAddr, msg)
+	if err != nil {
+		fmt.Printf("[%s] Failed to register: %v\n", truck["id"], err)
+		return
+	}
+	fmt.Printf("[%s] Registered: %v\n", truck["id"], reply)
+}
+
+func sendToManager(addr string, msg Message) (Message, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	encoder := json.NewEncoder(conn)
+	decoder := json.NewDecoder(conn)
+
+	if err := encoder.Encode(msg); err != nil {
+		return nil, err
+	}
+
+	var reply Message
+	if err := decoder.Decode(&reply); err != nil {
+		return nil, err
+	}
+	return reply, nil
 }
 
 // Decide truck movement
@@ -519,126 +588,101 @@ func truckLoop(truck map[string]interface{}) {
 	defer ticker.Stop()
 
 	id := truck["id"].(string)
-	mgr := truck["mgr"].(chan Message)
+	managerAddr := truck["managerAddr"].(string)
 
 	for range ticker.C {
 		tx := truck["x"].(int)
 		ty := truck["y"].(int)
 
-		// ask for nearest fire
-		nfReply := make(chan Message, 1)
-		mgr <- Message{
-			"type":  "nearest_fire_request",
-			"from":  id,
-			"x":     tx,
-			"y":     ty,
-			"reply": nfReply,
+		// Request nearest fire from manager
+		msg := Message{
+			"type": "nearest_fire_request",
+			"from": id,
+			"x":    tx,
+			"y":    ty,
 		}
 
-		var fx, fy int
-		haveFire := false
-		select {
-		case res := <-nfReply:
-			if ok, _ := res["ok"].(bool); ok {
-				fx = res["x"].(int)
-				fy = res["y"].(int)
-				haveFire = true
-			}
-		// No response this tick, treat as "no known fire"
-		case <-time.After(1500 * time.Millisecond):
-			
-		}
-
-		// if on a fire cell, equest water and extinguish fire
-		if haveFire && tx == fx && ty == fy {
-			wrep := make(chan Message, 1)
-			mgr <- Message{
-				"type":   "requestWater",
-				"from":   id,
-				"amount": 12,
-				"reply":  wrep,
-			}
-
-			got := 0
-			select {
-			case wr := <-wrep:
-				if ok, _ := wr["ok"].(bool); ok {
-					if v, ok2 := wr["got"].(int); ok2 {
-						got = v
-					}
-				}
-			case <-time.After(1 * time.Second):
-			}
-
-			if got > 0 {
-				erep := make(chan Message, 1)
-				mgr <- Message{
-					"type":  "extinguish",
-					"from":  id,
-					"x":     tx,
-					"y":     ty,
-					"water": got,
-					"reply": erep,
-				}
-				select {
-				case <-erep:
-					fmt.Printf("[%s] Extinguished attempt with %d water at (%d,%d)\n", id, got, tx, ty)
-				case <-time.After(1 * time.Second):
-				}
-			} else {
-				fmt.Printf("[%s] No water available at (%d,%d)\n", id, tx, ty)
-			}
+		reply, err := sendToManager(managerAddr, msg)
+		if err != nil {
+			fmt.Printf("[%s] Error contacting manager: %v\n", id, err)
 			continue
 		}
 
-		// choose fire direction and move towards it.
-		if haveFire {
-			dir := decideStep(tx, ty, fx, fy) // directions for truck: "n","s","e","w"
+		haveFire := false
+		var fx, fy int
+		if ok, exists := reply["ok"].(bool); exists && ok {
+			fx = int(reply["x"].(float64))
+			fy = int(reply["y"].(float64))
+			haveFire = true
+		}
 
-			mvReply := make(chan Message, 1)
-			mgr <- Message{
+		if !haveFire {
+			fmt.Printf("[%s] No fire to respond to.\n", id)
+			continue
+		}
+
+		// Move toward fire
+		dir := decideStep(tx, ty, fx, fy)
+		if dir == "" {
+			// Already at fire location, request water
+			fmt.Printf("[%s] At fire location (%d, %d). Requesting water...\n", id, tx, ty)
+
+			waterMsg := Message{
+				"type":   "requestWater",
+				"from":   id,
+				"amount": 12,
+			}
+			wr, err := sendToManager(managerAddr, waterMsg)
+			got := 0
+			if err == nil && wr["ok"].(bool) {
+				got = int(wr["got"].(float64))
+			} else {
+				fmt.Printf("[%s] Failed to get water: %v\n", id, err)
+			}
+
+			// Attempt to extinguish
+			extinguishMsg := Message{
+				"type":  "extinguish",
+				"from":  id,
+				"x":     tx,
+				"y":     ty,
+				"water": got,
+			}
+			resp, err := sendToManager(managerAddr, extinguishMsg)
+			if err == nil && resp["ok"].(bool) {
+				fmt.Printf("[%s] Extinguished fire with %d water at (%d,%d)\n", id, got, tx, ty)
+			} else {
+				fmt.Printf("[%s] Failed to extinguish fire at (%d,%d)\n", id, tx, ty)
+			}
+		} else {
+			// Request to move
+			moveMsg := Message{
 				"type":      "movement_request",
 				"from":      id,
 				"x":         tx,
 				"y":         ty,
 				"direction": dir,
-				"reply":     mvReply,
 			}
-
-			select {
-			case mr := <-mvReply:
-				if ok, _ := mr["ok"].(bool); ok {
-					nx := mr["newX"].(int)
-					ny := mr["newY"].(int)
-					truck["x"], truck["y"] = nx, ny
-					fmt.Printf("[%s] Move %s to (%d,%d)\n", id, dir, nx, ny)
-				} else {
-					// blocked, just wait for next tick (no random wiggle)
-					info, _ := mr["info"].(string)
-					if info == "" {
-						info = "move blocked"
-					}
-					fmt.Printf("[%s] %s; staying at (%d,%d)\n", id, info, tx, ty)
+			mr, err := sendToManager(managerAddr, moveMsg)
+			if err == nil && mr["ok"].(bool) {
+				nx := int(mr["newX"].(float64))
+				ny := int(mr["newY"].(float64))
+				truck["x"] = nx
+				truck["y"] = ny
+				fmt.Printf("[%s] Moved %s to (%d,%d)\n", id, dir, nx, ny)
+			} else {
+				info := "move blocked"
+				if err != nil {
+					info = err.Error()
+				} else if mr["info"] != nil {
+					info = mr["info"].(string)
 				}
-			case <-time.After(1 * time.Second):
-				// skip tick if no reply
+				fmt.Printf("[%s] %s; staying at (%d,%d)\n", id, info, tx, ty)
 			}
-			continue
-		}
-
-		// No fire, idle truck
-		fmt.Printf("[%s] No fire this tick; idling at (%d,%d)\n", id, tx, ty)
-	}
-	peers := truck["peers"].([]string)
-	if len(peers) > 0 {
-		reply, err := sendToTruck(peers[0], Message{"type": "ping", "from": truck["id"]})
-		if err != nil {
-			fmt.Printf("[%s] Failed to ping peer: %v\n", truck["id"], err)
-		} else {
-			fmt.Printf("[%s] Got response from peer: %v\n", truck["id"], reply)
 		}
 	}
 }
+
 
 // ----------------------- Main -----------------------
 func main() {
@@ -646,6 +690,10 @@ func main() {
 
 	// Create the central manager (with arbitrary example values)
 	manager := createManager(20, 500, 20)
+
+	managerPort := 9000
+	startManagerServer(manager, managerPort)
+
 
 	// Create the 'done' channel to signal when the simulation is over
 	done := make(chan struct{})
@@ -660,12 +708,14 @@ func main() {
 	truck1Port := 8001
 	truck2Port := 8002
 
-	// Create, register, and run 2 firetrucks at random grid positions (example)
-	truck1 := createTruck("T1", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message), truck1Port, []string{fmt.Sprintf("localhost:%d", truck2Port)})
-	truck2 := createTruck("T2", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message), truck2Port, []string{fmt.Sprintf("localhost:%d", truck1Port)})
+	managerAddr := fmt.Sprintf("localhost:%d", managerPort)
 
-	registerTruck(truck1)
-	registerTruck(truck2)
+	// Create, register, and run 2 firetrucks at random grid positions (example)
+	truck1 := createTruck("T1", rand.Intn(20), rand.Intn(20), truck1Port, managerAddr, []string{fmt.Sprintf("localhost:%d", truck2Port)})
+	truck2 := createTruck("T2", rand.Intn(20), rand.Intn(20), truck2Port, managerAddr, []string{fmt.Sprintf("localhost:%d", truck1Port)})
+
+	registerTruck(truck1, managerAddr)
+	registerTruck(truck2, managerAddr)
 
 	go truckLoop(truck1)
 	go truckLoop(truck2)
