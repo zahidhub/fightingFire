@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"math/rand"
 	"time"
+	"net"
+	"encoding/json"
+	"log"
 )
 
 /*
@@ -410,14 +413,77 @@ func display(manager map[string]interface{}) {
 // Add/modify/expand as needed
 
 // Create a firetruck - note: this creates a local truck but does not register it to the grid
-func createTruck(id string, x, y int, inbox chan Message) map[string]interface{} {
+func createTruck(id string, x, y int, inbox chan Message, port int, peers []string) map[string]interface{} {
 	return map[string]interface{}{
 		"id":    id,
 		"x":     x,
 		"y":     y,
 		"mgr":   inbox,
 		"reply": make(chan Message, 1),
+		"port" : port,
+		"peers" : peers,
 	}
+}
+
+func startTruckServer(truck map[string]interface{}) {
+	port := truck["port"].(int)
+	id := truck["id"].(string)
+
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("[%s] Failed to start server: %v\n", id, err)
+	}
+	fmt.Printf("[%s] Listening on %s\n", id, addr)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				fmt.Printf("[%s] Connection error: %v\n", id, err)
+				continue
+			}
+			go handleTruckMessage(truck, conn)
+		}
+	}()
+}
+
+func handleTruckMessage(truck map[string]interface{}, conn net.Conn) {
+	defer conn.Close()
+	var msg Message
+	decoder := json.NewDecoder(conn)
+	if err := decoder.Decode(&msg); err != nil {
+		fmt.Printf("[%s] Failed to decode message: %v\n", truck["id"], err)
+		return
+	}
+	// Example message type
+	if msg["type"] == "ping" {
+		fmt.Printf("[%s] Received ping from %s\n", truck["id"], msg["from"])
+	}
+	// Respond
+	encoder := json.NewEncoder(conn)
+	_ = encoder.Encode(Message{"reply": "pong", "from": truck["id"]})
+}
+
+func sendToTruck(addr string, msg Message) (Message, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	encoder := json.NewEncoder(conn)
+	decoder := json.NewDecoder(conn)
+
+	if err := encoder.Encode(msg); err != nil {
+		return nil, err
+	}
+
+	var reply Message
+	if err := decoder.Decode(&reply); err != nil {
+		return nil, err
+	}
+	return reply, nil
 }
 
 // Register a firetruck to the grid via the manager
@@ -563,6 +629,15 @@ func truckLoop(truck map[string]interface{}) {
 		// No fire, idle truck
 		fmt.Printf("[%s] No fire this tick; idling at (%d,%d)\n", id, tx, ty)
 	}
+	peers := truck["peers"].([]string)
+	if len(peers) > 0 {
+		reply, err := sendToTruck(peers[0], Message{"type": "ping", "from": truck["id"]})
+		if err != nil {
+			fmt.Printf("[%s] Failed to ping peer: %v\n", truck["id"], err)
+		} else {
+			fmt.Printf("[%s] Got response from peer: %v\n", truck["id"], reply)
+		}
+	}
 }
 
 // ----------------------- Main -----------------------
@@ -582,9 +657,12 @@ func main() {
 	addFire(manager, rand.Intn(20), rand.Intn(20))
 	addFire(manager, rand.Intn(20), rand.Intn(20))
 
+	truck1Port := 8001
+	truck2Port := 8002
+
 	// Create, register, and run 2 firetrucks at random grid positions (example)
-	truck1 := createTruck("T1", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message))
-	truck2 := createTruck("T2", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message))
+	truck1 := createTruck("T1", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message), truck1Port, []string{fmt.Sprintf("localhost:%d", truck2Port)})
+	truck2 := createTruck("T2", rand.Intn(20), rand.Intn(20), manager["inbox"].(chan Message), truck2Port, []string{fmt.Sprintf("localhost:%d", truck1Port)})
 
 	registerTruck(truck1)
 	registerTruck(truck2)
@@ -592,6 +670,8 @@ func main() {
 	go truckLoop(truck1)
 	go truckLoop(truck2)
 
+	startTruckServer(truck1)
+	startTruckServer(truck2)
 	// Finish simulation once the manager signals completion
 	<-done
 }
