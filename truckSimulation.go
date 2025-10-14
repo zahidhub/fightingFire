@@ -10,6 +10,10 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+const (
+    topicTruckStatus = "trucks.status" // all trucks publish & subscribe
+)
+
 // New type "Message" for truck-manager communication
 type Message map[string]interface{}
 
@@ -297,6 +301,43 @@ func startManager(manager map[string]interface{}) { //changed to use NATS
 	select {}
 }
 
+// PUB-SUB starting method
+func startTruckPubSub(truck map[string]interface{}) {
+    nc := truck["nc"].(*nats.Conn)
+    id := truck["id"].(string)
+
+    // SUBSCRIBE: to peers status
+    _, err := nc.Subscribe(topicTruckStatus, func(msg *nats.Msg) {
+        var m Message
+        if err := json.Unmarshal(msg.Data, &m); err != nil {
+            log.Println("bad status:", err)
+            return
+        }
+        from, _ := m["from"].(string)
+        if from == id {
+            return // ignore own
+        }
+
+    })
+    if err != nil {
+        log.Fatalf("[%s] subscribe status: %v", id, err)
+    }
+
+    // PUBLISH: status every 2s with current position
+    go func() {
+        ticker := time.NewTicker(2 * time.Second)
+        defer ticker.Stop()
+        for range ticker.C {
+            x := truck["x"].(int)
+            y := truck["y"].(int)
+            hb := Message{"type": "status", "from": id, "x": x, "y": y}
+            payload, _ := json.Marshal(hb)
+            _ = nc.Publish(topicTruckStatus, payload)
+        }
+    }()
+}
+
+
 // ------------------- Manager helper functions -------------------
 
 func inBounds(size, x, y int) bool {
@@ -434,6 +475,9 @@ func sendToManager(truck map[string]interface{}, msg Message) (Message, error) {
 
 // Decide truck movement
 func decideStep(x, y, fx, fy int) string {
+    if x == fx && y == fy {
+        return "" //at fire location, trigger extinguish path
+    }
 	switch {
 	case x < fx:
 		return "s"
@@ -588,6 +632,9 @@ func main() {
 
 	registerTruck(truck1)
 	registerTruck(truck2)
+
+		startTruckPubSub(truck1)
+	startTruckPubSub(truck2)
 
 	go truckLoop(truck1)
 	go truckLoop(truck2)
