@@ -12,9 +12,9 @@ import (
 type Message map[string]interface{}
 
 const (
-	topicTruckStatus = "trucks.status"
-	topicFireEvents  = "fires.events"
-	topicFireClaim   = "trucks.fire.claim"
+    topicTruckStatus = "trucks.status" // all trucks publishes thier location
+    topicFireStatus  = "fires.Status"      // station publishes fire info
+    topicFireClaim   = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
 )
 
 func main() {
@@ -44,7 +44,7 @@ func main() {
 	})
 
 	// Optional: see fires created/cleared
-	_, _ = nc.Subscribe(topicFireEvents, func(msg *nats.Msg) {
+	_, _ = nc.Subscribe(topicFireStatus, func(msg *nats.Msg) {
 		var m Message
 		if json.Unmarshal(msg.Data, &m) != nil {
 			return
@@ -52,7 +52,7 @@ func main() {
 		t, _ := m["type"].(string)
 		x := int(m["x"].(float64))
 		y := int(m["y"].(float64))
-		log.Printf(" PUB %s %s at (%d,%d)", topicFireEvents, t, x, y)
+		log.Printf(" PUB %s %s at (%d,%d)", topicFireStatus, t, x, y)
 	})
 
 	// Optional: see truck status beacons
