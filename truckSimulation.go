@@ -7,11 +7,19 @@ import (
 	"math/rand"
 	"time"
 
+	"io"
+	"os"
+
+	"sync"
+	"sync/atomic"
+
 	"github.com/nats-io/nats.go"
 )
 
 const (
-    topicTruckStatus = "trucks.status" // all trucks publish & subscribe
+	topicTruckStatus = "trucks.status"     // all trucks publishes thier location
+	topicFireStatus  = "fires.Status"      // station publishes fire info
+	topicFireClaim   = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
 )
 
 // New type "Message" for truck-manager communication
@@ -25,17 +33,17 @@ func createManager(size int, waterCapacity int, refillRate int) map[string]inter
 		grid[i] = make([]map[string]interface{}, size)
 		for j := 0; j < size; j++ {
 			grid[i][j] = map[string]interface{}{
-				"fire":      false,
-				"intensity": 0,
-				"truck":     "",
+				"fire":      false, // checks for fire
+				"intensity": 0,     // checks how strong the fire is
+				"truck":     "",    // truck id if occupied
 			}
 		}
 	}
 	return map[string]interface{}{
 		"grid":   grid,
-		"water":  waterCapacity,
-		"max":    waterCapacity,
-		"refill": refillRate,
+		"water":  waterCapacity,           // global water
+		"max":    waterCapacity,           // capacity for water
+		"refill": refillRate,              // refill rate for trucks
 		"inbox":  make(chan Message, 100), // This is where the messages from the trucks are sent to. It can hold up to 100 messages
 		"assign": make(map[string][2]int), // truckID[row, col] fire reserved for one specific truck
 	}
@@ -143,6 +151,7 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 		}
 		return
 
+	// Give water as much as possible up form the shared pool
 	case "requestWater":
 		amount := int(msg["amount"].(float64))
 		available := manager["water"].(int)
@@ -150,6 +159,7 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 		manager["water"] = available - take
 		msg["reply"].(chan Message) <- Message{"ok": true, "got": take}
 
+	// Extinguish fire with given water amount
 	case "extinguish":
 		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
 		water := int(msg["water"].(float64))
@@ -157,10 +167,18 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 		if cell["fire"].(bool) {
 			intensity := cell["intensity"].(int) - water
 			if intensity <= 0 {
+				// fire is extinguished
 				cell["fire"] = false
 				cell["intensity"] = 0
 
-				//release reservation for this truck if it matched
+				// Publish it in the topic, so other trucks know it
+				if nc, ok := manager["nc"].(*nats.Conn); ok {
+					evt := Message{"type": "fire extinguished", "x": x, "y": y}
+					data, _ := json.Marshal(evt)
+					_ = nc.Publish(topicFireStatus, data)
+				}
+
+				// release reservation for this truck if it matched
 				assign := manager["assign"].(map[string][2]int)
 				truckID := msg["from"].(string)
 				if pos, ok := assign[truckID]; ok && pos[0] == x && pos[1] == y {
@@ -175,57 +193,17 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 			msg["reply"].(chan Message) <- Message{"ok": false, "info": "no fire here"}
 		}
 
-	//Truck requests position of closest fire
-	case "requestNearestFire":
-		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
-		id := msg["from"].(string)
+	/*
+			// Decentralized, manager no longer assigns targets.
+			case "requestNearestFire":
 
-		assign := manager["assign"].(map[string][2]int)
+		    	if r, ok := msg["reply"].(chan Message); ok {
+		        	r <- Message{"ok": false, "info": "assignment disabled"}
+		    	}
+		    	return
+	*/
 
-		// if this truck already has a valid assignment, keep using it.
-		if pos, ok := assign[id]; ok {
-			ax, ay := pos[0], pos[1]
-			if inBounds(size, ax, ay) && grid[ax][ay]["fire"].(bool) {
-				nearestX, nearestY := ax, ay
-				msg["reply"].(chan Message) <- Message{"ok": true, "x": nearestX, "y": nearestY}
-				return
-			}
-			// fire gone or out-of-bounds -> drop stale assignment
-			delete(assign, id)
-		}
-
-		// build a set of already-reserved fire cells (by other trucks)
-		taken := make(map[[2]int]bool)
-		for _, p := range assign {
-			taken[[2]int{p[0], p[1]}] = true
-		}
-
-		// find nearest *unassigned* fire to (x,y)
-		minDistance := size * size
-		nearestX, nearestY := -1, -1
-		for i := 0; i < size; i++ {
-			for j := 0; j < size; j++ {
-				if grid[i][j]["fire"].(bool) && !taken[[2]int{i, j}] {
-					d := abs(i-x) + abs(j-y)
-					if d < minDistance {
-						minDistance = d
-						nearestX, nearestY = i, j
-					}
-				}
-			}
-		}
-
-		if nearestX == -1 && nearestY == -1 {
-			msg["reply"].(chan Message) <- Message{"ok": false, "info": "no fires detected"}
-			return
-		}
-
-		// reserve this fire for this truck
-		assign[id] = [2]int{nearestX, nearestY}
-		msg["reply"].(chan Message) <- Message{"ok": true, "x": nearestX, "y": nearestY}
-		return
-
-	//Truck Movement
+	// Truck Movement
 	case "requestMovement":
 		x, y := int(msg["x"].(float64)), int(msg["y"].(float64))
 		direction := msg["direction"].(string)
@@ -270,8 +248,11 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 	}
 }
 
-func startManager(manager map[string]interface{}) { //changed to use NATS
+// This method exposes the manager over NATS.
+// It forwards incoming NATS messages to the inmemory manager inbox and respons
+func startManager(manager map[string]interface{}) {
 	nc := connectNATS()
+	manager["nc"] = nc
 	subject := "manager.requests"
 
 	_, err := nc.Subscribe(subject, func(msg *nats.Msg) {
@@ -281,10 +262,14 @@ func startManager(manager map[string]interface{}) { //changed to use NATS
 			return
 		}
 
+		// A temporary reply channel so handleMessage can respond
 		replyChan := make(chan Message, 1)
 		request["reply"] = replyChan
+
+		// Push into managers inbox to be handled by the loop
 		manager["inbox"].(chan Message) <- request
 
+		// Wait briefly for the reply; A timeout if busy
 		select {
 		case reply := <-replyChan:
 			data, _ := json.Marshal(reply)
@@ -301,42 +286,91 @@ func startManager(manager map[string]interface{}) { //changed to use NATS
 	select {}
 }
 
-// PUB-SUB starting method
+// This method wires up each trucks local caches and the pub-sub listeners.
 func startTruckPubSub(truck map[string]interface{}) {
-    nc := truck["nc"].(*nats.Conn)
-    id := truck["id"].(string)
+	nc := truck["nc"].(*nats.Conn)
+	id := truck["id"].(string)
 
-    // SUBSCRIBE: to peers status
-    _, err := nc.Subscribe(topicTruckStatus, func(msg *nats.Msg) {
-        var m Message
-        if err := json.Unmarshal(msg.Data, &m); err != nil {
-            log.Println("bad status:", err)
-            return
-        }
-        from, _ := m["from"].(string)
-        if from == id {
-            return // ignore own
-        }
+	fires := &sync.Map{}         // known burning cells
+	claimed := &sync.Map{}       // which trucks own a cell
+	var target atomic.Value      // current fire target
+	target.Store([2]int{-1, -1}) // no target
 
-    })
-    if err != nil {
-        log.Fatalf("[%s] subscribe status: %v", id, err)
-    }
+	truck["target"] = &target
+	truck["fires"] = fires
+	truck["claimed"] = claimed
 
-    // PUBLISH: status every 2s with current position
-    go func() {
-        ticker := time.NewTicker(2 * time.Second)
-        defer ticker.Stop()
-        for range ticker.C {
-            x := truck["x"].(int)
-            y := truck["y"].(int)
-            hb := Message{"type": "status", "from": id, "x": x, "y": y}
-            payload, _ := json.Marshal(hb)
-            _ = nc.Publish(topicTruckStatus, payload)
-        }
-    }()
+	// Subscribe to to peers status
+	_, err := nc.Subscribe(topicTruckStatus, func(msg *nats.Msg) {
+		var m Message
+		if err := json.Unmarshal(msg.Data, &m); err != nil {
+			log.Println("bad status:", err)
+			return
+		}
+		from, _ := m["from"].(string)
+		if from == id {
+			return // ignore own
+		}
+
+	})
+	if err != nil {
+		log.Fatalf("[%s] subscribe status: %v", id, err)
+	}
+
+	// listen to fires created/cleared by the station
+	_, _ = nc.Subscribe(topicFireStatus, func(msg *nats.Msg) {
+		var m Message
+		if json.Unmarshal(msg.Data, &m) != nil {
+			return
+		}
+		t, _ := m["type"].(string)
+		x := int(m["x"].(float64)) // json numbers (float -> int)
+		y := int(m["y"].(float64)) // json numbers (float -> int)
+		key := [2]int{x, y}
+
+		fires := truck["fires"].(*sync.Map)
+		claimed := truck["claimed"].(*sync.Map)
+		tgt := truck["target"].(*atomic.Value)
+
+		switch t {
+		case "fire erupted":
+			fires.Store(key, true)
+			log.Printf("[%s] %s fire erupted at (%d,%d)", id, topicFireStatus, x, y)
+
+		case "fire extinguished":
+			fires.Delete(key)
+			claimed.Delete(key)
+			// drop target if it was extinguished
+			if cur, _ := tgt.Load().([2]int); cur == key {
+				tgt.Store([2]int{-1, -1})
+			}
+			log.Printf("[%s] %s fire extinguished at (%d,%d)", id, topicFireStatus, x, y)
+		}
+	})
+
+	// listen to peer claims so we avoid same target
+	_, _ = nc.Subscribe(topicFireClaim, func(msg *nats.Msg) {
+		var m Message
+		if json.Unmarshal(msg.Data, &m) != nil {
+			return
+		}
+
+		from, _ := m["from"].(string)
+		x := int(m["x"].(float64))
+		y := int(m["y"].(float64))
+		key := [2]int{x, y}
+
+		claimed := truck["claimed"].(*sync.Map)
+		claimed.Store(key, from)
+
+		tgt := truck["target"].(*atomic.Value)
+		if cur, _ := tgt.Load().([2]int); cur == key && from != id {
+			// Other truck calimed the fire it was trying for, so drop it
+			tgt.Store([2]int{-1, -1})
+			log.Printf("[%s] SUB %s: %s owns (%d,%d) — releasing target", id, topicFireClaim, from, x, y)
+		}
+	})
 }
-
 
 // ------------------- Manager helper functions -------------------
 
@@ -350,6 +384,12 @@ func addFire(manager map[string]interface{}, x, y int) {
 	if !grid[x][y]["fire"].(bool) {
 		grid[x][y]["fire"] = true
 		grid[x][y]["intensity"] = rand.Intn(3) + 1
+		// publish creation event
+		if nc, ok := manager["nc"].(*nats.Conn); ok {
+			evt := Message{"type": "fire erupted", "x": x, "y": y}
+			data, _ := json.Marshal(evt)
+			_ = nc.Publish(topicFireStatus, data)
+		}
 	}
 }
 
@@ -452,7 +492,7 @@ func createTruck(id string, x, y int, port int, managerAddr string, peers []stri
 	}
 }
 
-// Register a firetruck - changed to use NATS
+// Register a firetruck and place it in the grid.
 func registerTruck(truck map[string]interface{}) {
 	msg := Message{
 		"type": "register",
@@ -468,16 +508,17 @@ func registerTruck(truck map[string]interface{}) {
 	fmt.Printf("[%s] Registered: %v\n", truck["id"], reply)
 }
 
-func sendToManager(truck map[string]interface{}, msg Message) (Message, error) { //changed to use NATS
+// This method uses talks to the manager
+func sendToManager(truck map[string]interface{}, msg Message) (Message, error) {
 	nc := truck["nc"].(*nats.Conn)
 	return natsRequest(nc, "manager.requests", msg, 2*time.Second)
 }
 
 // Decide truck movement
 func decideStep(x, y, fx, fy int) string {
-    if x == fx && y == fy {
-        return "" //at fire location, trigger extinguish path
-    }
+	if x == fx && y == fy {
+		return "" //at fire location, trigger extinguish path
+	}
 	switch {
 	case x < fx:
 		return "s"
@@ -490,7 +531,9 @@ func decideStep(x, y, fx, fy int) string {
 	}
 }
 
-// Skeleton of firetruck actions
+// Skeleton of firetruck actions, It keeps a targer fire
+// walks one cell per tick, once reached the target, req-
+// uests water to extinquish, publishes truck status
 func truckLoop(truck map[string]interface{}) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -501,34 +544,71 @@ func truckLoop(truck map[string]interface{}) {
 		tx := truck["x"].(int)
 		ty := truck["y"].(int)
 
-		// Request nearest fire from manager
-		msg := Message{
-			"type": "requestNearestFire",
-			"from": id,
-			"x":    tx,
-			"y":    ty,
-		}
+		// caches maintained by startTruckPubSub
+		fires := truck["fires"].(*sync.Map)
+		claimed := truck["claimed"].(*sync.Map)
+		tgt := truck["target"].(*atomic.Value)
 
-		reply, err := sendToManager(truck, msg)
-		if err != nil {
-			fmt.Printf("[%s] Error contacting manager: %v\n", id, err)
-			continue
-		}
+		cur, _ := tgt.Load().([2]int)
 
-		haveFire := false
 		var fx, fy int
-		if ok, exists := reply["ok"].(bool); exists && ok {
-			fx = int(reply["x"].(float64))
-			fy = int(reply["y"].(float64))
-			haveFire = true
+
+		if cur[0] != -1 {
+			// Keep current target, keep it if still valid & not owned by others
+			_, burning := fires.Load(cur)
+
+			owner := ""
+			if oraw, taken := claimed.Load(cur); taken && oraw != nil {
+				owner = oraw.(string)
+			}
+			if !burning {
+				tgt.Store([2]int{-1, -1})
+				fmt.Printf("[%s] Target (%d,%d) gone. Releasing.\n", id, cur[0], cur[1])
+				continue
+			}
+			if owner != "" && owner != id {
+				tgt.Store([2]int{-1, -1})
+				fmt.Printf("[%s] Target (%d,%d) now owned by %s. Backing off.\n", id, cur[0], cur[1], owner)
+				continue
+			}
+			// still of that truck
+			fx, fy = cur[0], cur[1]
+		} else {
+			// No target, pick nearest unclaimed or self-claimed fire
+			best := [2]int{-1, -1}
+			bestD := 1 << 30
+			fires.Range(func(k, v any) bool {
+				key := k.([2]int)
+				// skip if claimed by others
+				if oraw, ok := claimed.Load(key); ok && oraw != nil {
+					o := oraw.(string)
+					if o != "" && o != id {
+						return true
+					}
+				}
+				d := abs(key[0]-tx) + abs(key[1]-ty)
+				if d < bestD {
+					bestD, best = d, key
+				}
+				return true
+			})
+
+			if best[0] == -1 {
+				fmt.Printf("[%s] No known unclaimed fires.\n", id)
+				continue
+			}
+
+			// publish when truck assigns itself, so peers back off
+			claim := Message{"type": "fire-claim", "from": id, "x": best[0], "y": best[1]}
+			data, _ := json.Marshal(claim)
+			_ = truck["nc"].(*nats.Conn).Publish(topicFireClaim, data)
+
+			claimed.Store(best, id)
+			tgt.Store(best)
+			fx, fy = best[0], best[1]
 		}
 
-		if !haveFire {
-			fmt.Printf("[%s] No fire to respond to.\n", id)
-			continue
-		}
-
-		// Move toward fire
+		// Move toward fire (fx,fy)
 		dir := decideStep(tx, ty, fx, fy)
 		if dir == "" {
 			// Already at fire location, request water
@@ -537,7 +617,7 @@ func truckLoop(truck map[string]interface{}) {
 			waterMsg := Message{
 				"type":   "requestWater",
 				"from":   id,
-				"amount": 12,
+				"amount": 20,
 			}
 			wr, err := sendToManager(truck, waterMsg)
 			got := 0
@@ -558,6 +638,10 @@ func truckLoop(truck map[string]interface{}) {
 			resp, err := sendToManager(truck, extinguishMsg)
 			if err == nil && resp["ok"].(bool) {
 				fmt.Printf("[%s] Extinguished fire with %d water at (%d,%d)\n", id, got, tx, ty)
+				// local cleanup, manager also broadcasts fire extinguished
+				fires.Delete([2]int{tx, ty})
+				claimed.Delete([2]int{tx, ty})
+				tgt.Store([2]int{-1, -1})
 			} else {
 				fmt.Printf("[%s] Failed to extinguish fire at (%d,%d)\n", id, tx, ty)
 			}
@@ -570,13 +654,25 @@ func truckLoop(truck map[string]interface{}) {
 				"y":         ty,
 				"direction": dir,
 			}
+
+			// Publish a status about the truck position
+			nc := truck["nc"].(*nats.Conn)
+			hb := Message{
+				"type": "status",
+				"from": id,
+				// read current values
+				"x": truck["x"],
+				"y": truck["y"],
+			}
+			payload, _ := json.Marshal(hb)
+			_ = nc.Publish(topicTruckStatus, payload)
+
 			mr, err := sendToManager(truck, moveMsg)
 			if err == nil && mr["ok"].(bool) {
 				nx := int(mr["newX"].(float64))
 				ny := int(mr["newY"].(float64))
 				truck["x"] = nx
 				truck["y"] = ny
-				//fmt.Printf("[%s] Moved %s to (%d,%d)\n", id, dir, nx, ny)
 			} else {
 				info := "move blocked"
 				if err != nil {
@@ -599,6 +695,7 @@ func connectNATS() *nats.Conn {
 	return nc
 }
 
+// This method sends a json request and decodes the json reply
 func natsRequest(nc *nats.Conn, subject string, msg Message, timeout time.Duration) (Message, error) {
 	data, _ := json.Marshal(msg)
 	reply, err := nc.Request(subject, data, timeout)
@@ -615,6 +712,11 @@ func natsRequest(nc *nats.Conn, subject string, msg Message, timeout time.Durati
 // ----------------------- Main -----------------------
 func main() {
 	rand.Seed(time.Now().UnixNano())
+
+	// stops printing the log
+	if os.Getenv("QUIET_LOGS") == "1" {
+		log.SetOutput(io.Discard)
+	}
 
 	// Create the central manager (with arbitrary example values)
 	manager := createManager(20, 500, 20)
@@ -633,7 +735,7 @@ func main() {
 	registerTruck(truck1)
 	registerTruck(truck2)
 
-		startTruckPubSub(truck1)
+	startTruckPubSub(truck1)
 	startTruckPubSub(truck2)
 
 	go truckLoop(truck1)

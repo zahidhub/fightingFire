@@ -1,5 +1,16 @@
 # Lab2-Group21-FightingFire
 
+From project root:
+```
+docker start nats-server
+
+QUIET_LOGS=1 go run .
+
+in another tarminal
+
+go run ./sniffer/sniffer.go
+
+```
 
 
 ## Getting started
