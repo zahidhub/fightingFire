@@ -12,9 +12,9 @@ import (
 type Message map[string]interface{}
 
 const (
-    topicTruckStatus = "trucks.status" // all trucks publishes thier location
-    topicFireStatus  = "fires.Status"      // station publishes fire info
-    topicFireClaim   = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
+	topicTruckStatus = "trucks.status"     // all trucks publishes thier location
+	topicFireStatus  = "fires.Status"      // station publishes fire info
+	topicFireClaim   = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
 )
 
 func main() {
@@ -39,8 +39,10 @@ func main() {
 		from, _ := m["from"].(string)
 		x := int(m["x"].(float64))
 		y := int(m["y"].(float64))
+		clock := int(m["timestamp"].(float64))
+
 		// We can’t know the publisher’s own “PUB” log from here, but we can show what the bus sees:
-		log.Printf(" PUB %s claim by %s at (%d,%d)", topicFireClaim, from, x, y)
+		log.Printf(" PUB %s claim by %s at (%d,%d) time: %d", topicFireClaim, from, x, y, clock)
 	})
 
 	// Optional: see fires created/cleared
