@@ -12,9 +12,11 @@ import (
 type Message map[string]interface{}
 
 const (
-	topicTruckStatus = "trucks.status"     // all trucks publishes thier location
-	topicFireStatus  = "fires.Status"      // station publishes fire info
-	topicFireClaim   = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
+	topicTruckStatus   = "trucks.status"     // all trucks publishes thier location
+	topicFireStatus    = "fires.Status"      // station publishes fire info
+	topicFireClaim     = "trucks.fire.claim" // trucks pub and sub the fire they are fighting
+	topicWaterRequest  = "trucks.water.request"
+	topicWaterApproval = "trucks.water.approval"
 )
 
 func main() {
@@ -67,6 +69,27 @@ func main() {
 		x := int(m["x"].(float64))
 		y := int(m["y"].(float64))
 		log.Printf(" SUB %s %s at (%d,%d)", topicTruckStatus, from, x, y)
+	})
+
+	_, _ = nc.Subscribe(topicWaterRequest, func(msg *nats.Msg) {
+		var m Message
+		if json.Unmarshal(msg.Data, &m) != nil {
+			return
+		}
+		from, _ := m["from"].(string)
+		amount := int(m["amount"].(float64))
+
+		log.Printf(" SUB %s request by %s amount: %d", topicWaterRequest, from, amount)
+	})
+	_, _ = nc.Subscribe(topicWaterApproval, func(msg *nats.Msg) {
+		var m Message
+		if json.Unmarshal(msg.Data, &m) != nil {
+			return
+		}
+		truck, _ := m["truck"].(string)
+		granted := int(m["amount"].(float64))
+
+		log.Printf(" SUB %s approval to %s granted: %d", topicWaterApproval, truck, granted)
 	})
 
 	fmt.Println(" listening…")
