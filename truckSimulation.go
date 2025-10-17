@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"github.com/nats-io/nats.go"
+
+	"container/heap"
 )
 
 const (
@@ -26,6 +28,35 @@ const (
 
 // New type "Message" for truck-manager communication
 type Message map[string]interface{}
+
+// New type Priority Queue for water requests
+type pqItem struct {
+	msg       Message
+	timestamp int
+	index     int
+}
+type MessagePQ []*pqItem
+
+func (pq MessagePQ) Len() int { return len(pq) }
+func (pq MessagePQ) Less(i, j int) bool {
+	return pq[i].timestamp < pq[j].timestamp
+}
+func (pq MessagePQ) Swap(i, j int) {
+	pq[i], pq[j] = pq[j], pq[i]
+	pq[i].index = i
+	pq[j].index = j
+}
+func (pq *MessagePQ) Push(x any) {
+	item := x.(*pqItem)
+	*pq = append(*pq, item)
+}
+func (pq *MessagePQ) Pop() any {
+	old := *pq
+	n := len(old)
+	item := old[n-1]
+	*pq = old[0 : n-1]
+	return item
+}
 
 // ----------------------- Central manager -----------------------
 // Create manager
@@ -48,6 +79,7 @@ func createManager(size int, waterCapacity int, refillRate int) map[string]inter
 		"refill": refillRate,              // refill rate for trucks
 		"inbox":  make(chan Message, 100), // This is where the messages from the trucks are sent to. It can hold up to 100 messages
 		"assign": make(map[string][2]int), // truckID[row, col] fire reserved for one specific truck
+		"pqueue": &MessagePQ{},
 	}
 }
 
@@ -57,14 +89,18 @@ func runManager(manager map[string]interface{}, stopAfter int, tick time.Duratio
 	grid := manager["grid"].([][]map[string]interface{})
 	size := len(grid)
 
+	pq := manager["pqueue"].(*MessagePQ)
+	heap.Init(pq)
+
 	timestep := 0
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 
 	for {
 		timestep++
+		waterRequestsHandled := 0
 		// Handle messages from trucks
-		drainMessages(manager)
+		waterRequestsHandled = drainMessages(manager)
 
 		// Spread fires every 2 timesteps
 		if timestep%2 == 0 {
@@ -88,7 +124,23 @@ func runManager(manager map[string]interface{}, stopAfter int, tick time.Duratio
 		for time.Now().Before(waitUntil) {
 			select {
 			case msg := <-inbox:
-				handleMessage(manager, msg)
+				if msg["type"] == "requestWater" {
+					ts := 0
+					if t, ok := msg["timestamp"].(float64); ok {
+						ts = int(t)
+					}
+					pq := manager["pqueue"].(*MessagePQ)
+					heap.Push(pq, &pqItem{msg: msg, timestamp: ts})
+
+					// Try to process immediately if capacity left
+					if waterRequestsHandled < 2 && pq.Len() > 0 {
+						item := heap.Pop(pq).(*pqItem)
+						handleMessage(manager, item.msg)
+						waterRequestsHandled++
+					}
+				} else {
+					handleMessage(manager, msg)
+				}
 			default:
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -104,16 +156,35 @@ func runManager(manager map[string]interface{}, stopAfter int, tick time.Duratio
 
 // Drain messages from the manager's inbox; it is called at the start of each timestep (tick),
 // meaning that the manager processes all pending truck requests at the start of each timestep (tick)
-func drainMessages(manager map[string]interface{}) {
+func drainMessages(manager map[string]interface{}) int {
 	inbox := manager["inbox"].(chan Message)
+	pq := manager["pqueue"].(*MessagePQ)
+	handled := 0
+
 	for {
 		select {
 		case msg := <-inbox:
-			handleMessage(manager, msg)
+			if msg["type"] == "requestWater" {
+				ts := 0
+				if t, ok := msg["timestamp"].(float64); ok {
+					ts = int(t)
+				}
+				heap.Push(pq, &pqItem{msg: msg, timestamp: ts})
+			} else {
+				handleMessage(manager, msg)
+			}
 		default:
-			return
+			goto PROCESS_PQ
 		}
 	}
+PROCESS_PQ:
+	// Handle up to 2 per tick
+	for i := 0; i < 2 && pq.Len() > 0; i++ {
+		item := heap.Pop(pq).(*pqItem)
+		handleMessage(manager, item.msg)
+		handled++
+	}
+	return handled
 }
 
 // Handle messages (placeholder)
@@ -156,7 +227,9 @@ func handleMessage(manager map[string]interface{}, msg Message) {
 		manager["water"] = available - take
 		fmt.Printf("[MANAGER] requestWater from %v amount=%d available=%d granted=%d\n",
 			msg["from"], amount, available, take) //debug
-		msg["reply"].(chan Message) <- Message{"ok": true, "got": take}
+		if reply, ok := msg["reply"].(chan Message); ok {
+			reply <- Message{"ok": true, "got": take}
+		}
 
 	// Extinguish fire with given water amount
 	case "extinguish":
@@ -750,9 +823,6 @@ func truckLoop(truck map[string]interface{}) {
 				tgt.Store([2]int{-1, -1})
 			} else {
 				fmt.Printf("[%s] Failed to extinguish fire at (%d,%d)\n", id, tx, ty)
-				fires.Delete([2]int{tx, ty})
-				claimed.Delete([2]int{tx, ty})
-				tgt.Store([2]int{-1, -1})
 			}
 			truck["water"].(*atomic.Int64).Store(0)
 
