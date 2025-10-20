@@ -10,6 +10,10 @@ in another tarminal
 
 go run ./sniffer/sniffer.go
 
+Windows: set QUIET_LOGS=1 && go run main.go
+
+Powershell: $env:QUIET_LOGS="1"; go run main.go
+
 ```
 
 
